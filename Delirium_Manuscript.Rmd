@@ -1,0 +1,1823 @@
+---
+title: "Delirium"
+output:
+  html_document:
+    toc: yes
+    toc_float: yes
+    toc_depth: 2
+  pdf_document:
+    toc: yes
+    toc_depth: '2'
+---
+
+```{r,echo=FALSE}
+knitr::opts_chunk$set(warning=FALSE,message=FALSE)
+```
+
+```{r,echo=FALSE}
+# LOAD PACKAGES
+library(tidyverse)
+library(haven)
+library(gtsummary)
+library(matrixStats)
+library(grid)
+library(consort)
+library(here)
+library(mvtnorm)
+library(ggpubr)
+library(mgcv)
+library(broom)
+library(ggcorrplot)
+```
+
+```{r,echo=FALSE}
+# LOAD DATA 
+
+# Covariates
+covs= read_csv("data/covariates_cohort.csv")
+
+# Time series
+longdats=readRDS(here::here("data/hemo_timeseries_interp_cohort.rds"))
+
+# Exclusion Data
+exclusion_summary <- read.csv(here::here("data/exclusion_summary_cohort.csv"))
+
+# Delirium 
+deliriumall <- read_dta(here::here("data/Full.cohort.2414.11.10.23.v1..Deliriumadded.dta"))
+deliriumall$delirium=ifelse(deliriumall$num_pos>0, 1, 0)
+
+```
+
+
+
+# Primary Manuscript 
+
+## Inclusion/Exclusion Flowchart
+
+```{r,echo=FALSE}
+
+## Missing delirium- check if delirium is NA
+# Note all covs$id are in deliriumall$id
+missingdelids=deliriumall %>% filter(is.na(delirium)) %>% pull(id)
+exclusion_summary= exclusion_summary %>% filter(!id %in% missingdelids)
+
+## Dialysis or creat>4
+
+dialcreatids=exclusion_summary %>% filter(has_dialysis==1|has_renal_failure==1)%>% pull(id)
+exclusion_summary= exclusion_summary %>% filter(!id %in% dialcreatids)
+
+## Remove XC>1
+
+xcids=exclusion_summary %>% filter(has_multiple_axc==1)%>% pull(id)
+exclusion_summary= exclusion_summary %>% filter(!id %in% xcids)
+
+### Remove those with ECMO
+
+ecmoids=exclusion_summary %>% filter(has_ecmo==1)%>% pull(id)
+exclusion_summary= exclusion_summary %>% filter(!id %in% ecmoids)
+
+## Remove Multiple Anes
+
+anesids=exclusion_summary %>% filter(has_multiple_anesthesia ==1)%>% pull(id)
+exclusion_summary= exclusion_summary %>% filter(!id %in% anesids)
+
+## Remove Hemo 
+
+badhemoids= exclusion_summary %>% filter(rowSums(across(starts_with("is_missing"))==1)>0 )%>% pull(id)
+exclusion_summary= exclusion_summary %>% filter(!id %in% badhemoids)
+############################
+
+
+g=add_box(txt="Cardiac Population (n=2,414)")|>
+  add_side_box(txt="Excluded (n=342):\n\u2022 Missing delirium information")|>
+  add_box(txt="Patients (n=2072)")|>
+  add_side_box(txt="Excluded (n=57):\n\u2022 Preoperative dialysis or baseline creatinine >4")|>
+  add_box(txt="Patients (n=2015)")|>
+  add_side_box(txt="Excluded (n=24):\n\u2022 >1 Aortic cross-clamp application")|>
+  add_box(txt="Patients (n=1991)")|>
+  add_side_box(txt="Excluded (n=13):\n\u2022 Use of intraoperative extracorporeal membrane oxygenation")|>
+  add_box(txt="Patients (n=1978)")|>
+  add_side_box(txt="Excluded (n=0):\n\u2022 Additional surgical procedures after the index procedure")|>
+  add_box(txt="Patients (n=1978)")|>
+  add_side_box(txt="Excluded (n=219):\n\u2022 Lack of hemodynamic data")|>
+  add_box(txt="Patients (n=1759)")
+plot(g)
+```
+
+
+## Process Data
+
+```{r}
+longdats= longdats %>% left_join(deliriumall%>%dplyr::select(id,delirium),by="id") %>% filter(id %in% exclusion_summary$id)%>% filter(cat_cpb %in% c("pre","intra","post"))
+
+deliriumall$tobaccouse= ifelse(deliriumall$tobaccouse=="CURRENT EVERY DAY SMOKER",1,0)
+deliriumall$arrhythafib= ifelse(deliriumall$arrhythafib=="CONTINUOUS / PERSISTENT"|deliriumall$arrhythafib=="LONGSTANDING PERSISTENT"|deliriumall$arrhythafib=="PAROXYSMAL"|deliriumall$arrhythafib=="PERMANENT"| deliriumall$arrhythafib=="PERSISTENT",1,0)
+
+covs$surgcat3 <- factor(covs$surgcat3, 
+                       levels = 1:4, 
+                       labels = c("Isolated CABG", 
+                                  "Isolated AVR or MVR", 
+                                  "CABG+AVR or CABG+MVR", 
+                                  "Other"))
+
+deliriumdf=left_join(covs, deliriumall %>% dplyr::select(id, delirium, num_pos,num_neg, num_uta,num_total,num_empty,arrhythafib,tobaccouse),by = "id")%>% filter(id %in% exclusion_summary$id)
+
+longdats <- 
+  longdats %>%
+  group_by(id) %>%
+  mutate(start_MAP = min(time[!is.na(val_MAP)]),
+         end_MAP = max(time[!is.na(val_MAP)])) %>%
+  filter(time <= end_MAP & time >= start_MAP)
+
+# Create Euroscore 
+
+deliriumdf$bin_female= ifelse(deliriumdf$cat_gender=="Female",1,0)
+deliriumdf$bin_creatlst= ifelse(deliriumdf$val_creatlst>2.26,1,0)
+deliriumdf$bin_hdef_3050= ifelse(deliriumdf$val_hdef>=30 & deliriumdf$val_hdef<=50, 1, 0)
+deliriumdf$bin_hdef_less30= ifelse(deliriumdf$val_hdef<30, 1, 0)
+deliriumdf$bin_procedure= ifelse(deliriumdf$cat_surgcat16!="1_CABG",1,0)
+
+deliriumdf= deliriumdf %>% mutate(euroscore=
+                                    ((1 + pmax(val_age, 59) - 59)* 0.0666354)+
+                                    (bin_female * 0.3304052)+
+                                    (bin_creatlst* 0.6521653)+
+                                    (bin_pvd*0.6558917)+
+                                    (bin_copd * 0.4931341)+
+                                    #neurological dysfunction
+                                    (bin_redo*1.002625)+
+                                    (bin_priormi * 0.5460218)+
+                                    (bin_hdef_3050 * 0.4191643) + 
+                                    (bin_hdef_less30* 1.094443)+
+                                    # systolic pulmonary pressure
+                                    # active endocarditis
+                                    # unstable angina
+                                    (bin_emergent * 0.7127953)+
+                                    (bin_preopinotrop* 0.9058132)+
+                                    # ventricular septal rupture
+                                    (bin_procedure * 0.5420364)+
+                                    #thoracic aortic surgery
+                                    -4.789594) %>%
+                            mutate(predmort_euroscore=((exp(euroscore))/(1+exp(euroscore))*100))
+
+
+rm(g,covs,deliriumall,anesids,badhemoids,dialcreatids,ecmoids,missingdelids,xcids,exclusion_summary)
+```
+
+
+
+## Covariate Table 
+
+```{r,echo=FALSE}
+tableone_covs= deliriumdf %>% dplyr::select(delirium,val_age,cat_gender, cat_race, bin_chf, bin_dm, val_creatlst, bin_cva, bin_hypertn,val_perfustm,predmort_euroscore,surgcat3, bin_pvd, bin_priormi,tobaccouse,arrhythafib)
+                                          
+colnames(tableone_covs)=c("Delirium","Age","Gender","Race", "Congestive Heart Failure", "Diabetes", "Baseline Creatinine", "Stroke", "Hypertension", "Length of Bypass", "Euroscore Risk", "Surgery Type", "Peripheral Vascular Disease", "History of Myocardial Infarction", "Tobacco Use", "Atrial Fibrillation")
+                                                                   
+
+tableone_covs$Delirium=ifelse(tableone_covs$Delirium==1, "Delirium", "No Delirium")
+
+summary_table=tableone_covs %>% tbl_summary(by=Delirium, statistic=all_continuous()~"{mean} ({sd})", missing_text = "Missing") %>% add_overall() %>% add_p()
+summary_table
+
+table1_df <- as_tibble(summary_table) 
+write.csv(table1_df, "table1.csv", row.names = FALSE)
+```
+
+
+
+## CVP Univariate Ranges Plot 
+
+```{r,echo=FALSE}
+temp <- longdats %>% filter( cat_cpb %in% c("pre", "intra", "post") ) %>% group_by(id, delirium) %>% filter(!is.na(val_CVP))%>% summarize(
+  cvp_2 = sum(val_CVP <= 2),
+  cvp_2_4 = sum(val_CVP >2 &  val_CVP <= 4),
+  cvp_4_6 = sum(val_CVP >4 &  val_CVP <= 6),
+  cvp_6_8 = sum(val_CVP >6 &  val_CVP <= 8),
+  cvp_8_10 = sum(val_CVP >8 &  val_CVP <= 10),
+  cvp_10_12 = sum(val_CVP >10 &  val_CVP <= 12),
+  cvp_12_14 = sum(val_CVP >12&  val_CVP <= 14),
+  cvp_14_16 = sum(val_CVP >14 &  val_CVP <= 16),
+  cvp_16_18 = sum(val_CVP >16 &  val_CVP <= 18),
+  cvp_18_20 = sum(val_CVP >18 &  val_CVP <= 20)
+) %>% ungroup() 
+
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+names(temp)[names(temp)=="temp.id"]="id"
+temp[is.na(temp)]=0
+
+
+bricks=colnames(temp)[-c(1:2)]
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates, by="id" )
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+outcome="delirium"
+
+###########################################
+
+jplotdata=function(brick){
+  ######## Bricks Only
+  char_form = paste0(outcome, " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out1 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out1=  out1 %>% 
+    dplyr::filter(term == brick)
+   ######## Covariates 
+  char_form = paste0(outcome, " ~ ", covar_formmed, " + ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out2 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out2=  out2 %>% 
+    dplyr::filter(term == brick)
+  return(cbind(out1,out2))
+}  
+resjplot=t(sapply(bricks, jplotdata))
+resjplot=rbind(resjplot[,1:7], resjplot[,8:14])
+resjplotdat=data.frame(resjplot)
+resjplotdat$term=rep(c("[0-2]","(2-4]","(4-6]","(6-8]","(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"),2)
+resjplotdat$term=factor(resjplotdat$term,levels=c("[0-2]","(2-4]","(4-6]","(6-8]","(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"))
+resjplotdat$est=exp(as.numeric(resjplotdat$estimate))
+resjplotdat$lb=exp(as.numeric(resjplotdat$conf.low))
+resjplotdat$ub=exp(as.numeric(resjplotdat$conf.high))
+resjplotdat$type=c(rep("Univariate",10),rep("Adjusted",10))
+
+############# CMA- Correction for Multiplicity
+#1) subset data into delirium and non
+
+deldat=temp %>% filter(delirium==1)
+nodeldat=temp %>% filter(delirium==0) 
+
+mat=matrix(,nrow=10,ncol=1000)
+i=0
+while(i<1001){
+  # 2) resample with replacement from delirium and non to form same-sized df
+  samp_del=deldat[sample(nrow(deldat),nrow(deldat),replace=TRUE),]
+  samp_nodel=nodeldat[sample(nrow(nodeldat),nrow(nodeldat),replace=TRUE),]
+  newdata=rbind(samp_del,samp_nodel)
+  ## 3) run regressions for each brick +covariates
+  jplotdata=function(brick){
+    form = as.formula(paste0(outcome, " ~ ", brick, " + ", covar_formmed))
+    mod = glm(formula = form, data = newdata, family = binomial())
+    out2=mod$coefficients[2]
+    return(out2)
+  }
+  # 4) form matrix of betas where each row is betas from 1 sample
+  mat[,i]=t(sapply(bricks, jplotdata))
+  i=i+1
+}
+#5) find correlation matrix
+corr_temp=cor(t(mat))
+cma_val=mvtnorm::qmvnorm(p=0.95,corr=corr_temp,tail="both.tails")$quantile
+#####
+covmeds=resjplotdat %>% filter(type=="Adjusted")
+covmeds$type=rep("Adjusted, with CMA",10)
+covmeds$lb=exp(unlist(unname(covmeds$estimate))-cma_val*unlist(unname(covmeds$std.error)))
+covmeds$ub=exp(unlist(unname(covmeds$estimate))+cma_val*unlist(unname(covmeds$std.error)))
+resjplotdat=rbind(resjplotdat,covmeds)
+resjplotdat$type=factor(resjplotdat$type,levels=c("Univariate","Adjusted","Adjusted, with CMA"))
+
+
+#################################################################
+# Plot
+
+plot = resjplotdat %>%
+  ggplot() +
+  geom_point(aes(x = term, y = est, col = type, shape = type), 
+             position = position_dodge(0.5)) +
+  geom_errorbar(aes(x = term, ymin = lb, ymax = ub, col = type), 
+                position = position_dodge(0.5), width = 0.6, size = 1) +
+  geom_hline(aes(yintercept = 1), col = "darkgrey") +
+  theme_bw() +
+  labs(colour = "95% CI",shape="95% CI") +
+  theme(legend.position = "bottom", axis.text.x = element_text(size = 10)) +
+  xlab("CVP (mmHg) Range") +
+  ylab("Odds Ratio (per 5 minutes in range)") +
+  geom_hline(yintercept = 1) +
+  theme(text = element_text(size = 13)) +
+  guides(colour = guide_legend(nrow = 3)) +  # Adjust number of rows to fit the legend better
+  geom_hline(yintercept = 1, size = 0.7) +
+  theme(legend.position = c(0.22, 0.81)) +
+  theme(legend.key = element_blank(), legend.background = element_blank()) +
+  theme(axis.title.x = element_text(margin = margin(t = 5))) +
+  theme(axis.title.y = element_text(margin = margin(r = 3))) 
+
+plot
+```
+
+
+
+## MAP Univariate Ranges Plot {.tabset}
+
+```{r,echo=FALSE}
+# MAP by 5
+temp <- longdats %>% filter( cat_cpb %in% c("pre", "intra", "post") ) %>% group_by(id, delirium) %>% filter(!is.na(val_MAP))%>% summarize(
+  map_4550 = sum(val_MAP >=45 &  val_MAP <= 50),
+  map_5055 = sum(val_MAP >50 &  val_MAP <=55),
+  map_5560 = sum(val_MAP >55 &  val_MAP <= 60),
+  map_6065 = sum(val_MAP >60 &  val_MAP <= 65),
+  map_6570 = sum(val_MAP >65 &  val_MAP <= 70),
+  map_7075 = sum(val_MAP >70 &  val_MAP <= 75),
+  map_7580 = sum(val_MAP >75 & val_MAP <= 80),
+  map_8085 = sum(val_MAP >80 &  val_MAP <= 85),
+  map_8590 = sum(val_MAP >85 &  val_MAP <= 90),
+  map_9095 = sum(val_MAP >90 &  val_MAP <= 95),
+  map_95100 = sum(val_MAP >95 &  val_MAP <= 100),
+  map_100105 = sum(val_MAP >100 &  val_MAP <= 105),
+  map_105110 = sum(val_MAP >105 &  val_MAP <= 110),
+  map_110115 = sum(val_MAP >110 & val_MAP <= 115)
+) %>% ungroup() 
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+names(temp)[names(temp)=="temp.id"]="id"
+temp[is.na(temp)]=0
+
+
+bricks=colnames(temp)[-c(1:2)]
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates, by="id" )
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+
+###########################################
+outcome="delirium"
+
+jplotdata=function(brick){
+  ######## Bricks Only
+  char_form = paste0(outcome, " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out1 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out1=  out1 %>% 
+    dplyr::filter(term == brick)
+   ######## Covariates 
+  char_form = paste0(outcome, " ~ ", covar_formmed, " + ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out2 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out2=  out2 %>% 
+    dplyr::filter(term == brick)
+  
+  return(cbind(out1,out2))
+}  
+resjplot=t(sapply(bricks, jplotdata))
+resjplot=rbind(resjplot[,1:7], resjplot[,8:14])
+resjplotdat=data.frame(resjplot)
+resjplotdat$term=rep(c("[45-50]","(50-55]","(55-60]","(60-65]","(65-70]","(70-75]","(75-80]","(80-85]","(85-90]","(90-95]","(95-100]","(100-105]","(105-110]","(110-115]"),2)
+resjplotdat$term=factor(resjplotdat$term,levels=c("[45-50]","(50-55]","(55-60]","(60-65]","(65-70]","(70-75]","(75-80]","(80-85]","(85-90]","(90-95]","(95-100]","(100-105]","(105-110]","(110-115]"))
+resjplotdat$est=exp(as.numeric(resjplotdat$estimate))
+resjplotdat$lb=exp(as.numeric(resjplotdat$conf.low))
+resjplotdat$ub=exp(as.numeric(resjplotdat$conf.high))
+resjplotdat$type=c(rep("Univariate",14),rep("Adjusted",14))
+
+############# CMA- Correction for Multiplicity
+#1) subset data 
+
+deldat=temp %>% filter(delirium==1)
+nodeldat=temp %>% filter(delirium==0) 
+
+mat=matrix(,nrow=14,ncol=1000)
+i=0
+while(i<1001){
+  # 2) resample with replacement from delirium and non to form same-sized df
+  samp_del=deldat[sample(nrow(deldat),nrow(deldat),replace=TRUE),]
+  samp_nodel=nodeldat[sample(nrow(nodeldat),nrow(nodeldat),replace=TRUE),]
+  newdata=rbind(samp_del,samp_nodel)
+  ## 3) run regressions for each brick +covariates
+  jplotdata=function(brick){
+    form = as.formula(paste0(outcome, " ~ ", brick, " + ", covar_formmed))
+    mod = glm(formula = form, data = newdata, family = binomial())
+    out2=mod$coefficients[2]
+    return(out2)
+  }
+  # 4) form matrix of betas where each row is betas from 1 sample
+  mat[,i]=t(sapply(bricks, jplotdata))
+  i=i+1
+}
+#5) find correlation matrix
+corr_temp=cor(t(mat))
+cma_val=mvtnorm::qmvnorm(p=0.95,corr=corr_temp,tail="both.tails")$quantile
+#####
+covmeds=resjplotdat %>% filter(type=="Adjusted")
+covmeds$type=rep("Adjusted, with CMA",14)
+covmeds$lb=exp(unlist(unname(covmeds$estimate))-cma_val*unlist(unname(covmeds$std.error)))
+covmeds$ub=exp(unlist(unname(covmeds$estimate))+cma_val*unlist(unname(covmeds$std.error)))
+resjplotdat=rbind(resjplotdat,covmeds)
+resjplotdat$type=factor(resjplotdat$type,levels=c("Univariate","Adjusted","Adjusted, with CMA"))
+
+
+########## ##### ##### ##### ##### ##### ##### ##### ##### ##### ##### ##### #####  
+#PLOT
+
+
+
+plot = resjplotdat %>%
+  ggplot() +
+  geom_point(aes(x = term, y = est, col = type, shape = type), 
+             position = position_dodge(0.5)) +
+  geom_errorbar(aes(x = term, ymin = lb, ymax = ub, col = type), 
+                position = position_dodge(0.5), width = 0.6, size = 1) +
+  geom_hline(aes(yintercept = 1), col = "darkgrey") +
+  theme_bw() +
+  labs(colour = "95% CI",shape="95% CI") +
+  theme(legend.position = "bottom", axis.text.x = element_text(size = 10)) +
+  xlab("MAP (mmHg) Range") +
+  ylab("Odds Ratio (per 5 minutes in range)") +
+  geom_hline(yintercept = 1) +
+  theme(text = element_text(size = 13)) +
+  guides(colour = guide_legend(nrow = 3)) +  # Adjust number of rows to fit the legend better
+  geom_hline(yintercept = 1, size = 0.7) +
+  theme(legend.position = c(0.22, 0.81)) +
+  theme(legend.key = element_blank(), legend.background = element_blank()) +
+  theme(axis.title.x = element_text(margin = margin(t = 5))) 
+
+plot
+```
+
+
+
+## Adjusted Shells
+
+
+```{r,echo=FALSE}
+#Create shell_res
+
+temp <- longdats %>% group_by(id,delirium) %>% filter( cat_cpb %in% c("pre", "intra", "post")) %>%
+  mutate(cut_MAP = cut(val_MAP, breaks=seq(45, 115, 10), include.lowest = T),
+         cut_CVP = cut(val_CVP, breaks=c(0, 2, 4, seq(6, 20, 2)), include.lowest = T)) %>%
+  dplyr::count(cut_MAP, cut_CVP, .drop=F) %>% drop_na() %>% mutate(
+    MAP_CVP = paste("MAP", cut_MAP, "CVP", cut_CVP),
+  ) %>% pivot_wider(names_from = MAP_CVP, values_from = n, id_cols = c(id,delirium))
+
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.id"]="id"
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+
+temp= temp %>% rowwise() %>% mutate(group1=sum(MAP..95.105..CVP..0.2.,MAP..95.105..CVP..2.4.,MAP..95.105..CVP..4.6.,MAP..95.105..CVP..6.8.,MAP..105.115..CVP..0.2.,MAP..105.115..CVP..2.4.,MAP..105.115..CVP..4.6.,MAP..105.115..CVP..6.8.))
+
+temp = temp %>% rowwise() %>%mutate(group2 = sum(
+  MAP..75.85..CVP..0.2.,
+    MAP..75.85..CVP..2.4.,
+    MAP..75.85..CVP..4.6.,
+    MAP..75.85..CVP..6.8.,
+    MAP..85.95..CVP..0.2.,
+    MAP..85.95..CVP..2.4.,
+    MAP..85.95..CVP..4.6.,
+    MAP..85.95..CVP..6.8.,
+    MAP..85.95..CVP..8.10.,
+    MAP..95.105..CVP..8.10.,
+    MAP..105.115..CVP..8.10.))
+
+temp = temp %>% rowwise() %>% mutate(group3 = sum(
+  MAP..55.65..CVP..0.2.,
+    MAP..55.65..CVP..2.4.,
+    MAP..55.65..CVP..4.6.,
+    MAP..55.65..CVP..6.8.,
+    MAP..65.75..CVP..0.2.,
+    MAP..65.75..CVP..2.4.,
+    MAP..65.75..CVP..4.6.,
+    MAP..65.75..CVP..6.8.,
+    MAP..65.75..CVP..8.10.,
+    MAP..65.75..CVP..10.12.,
+    MAP..75.85..CVP..8.10.,
+    MAP..75.85..CVP..10.12.,
+    MAP..85.95..CVP..10.12.,
+    MAP..95.105..CVP..10.12.,
+    MAP..105.115..CVP..10.12.))
+
+temp=temp %>% rowwise() %>%mutate(group4=sum(
+    MAP..45.55..CVP..0.2.,
+    MAP..45.55..CVP..2.4.,
+    MAP..45.55..CVP..4.6.,
+    MAP..45.55..CVP..6.8.,
+    MAP..55.65..CVP..8.10.,
+    MAP..55.65..CVP..10.12.,
+    MAP..65.75..CVP..12.14.,
+    MAP..65.75..CVP..14.16.,
+    MAP..75.85..CVP..12.14.,
+    MAP..75.85..CVP..14.16.,
+    MAP..85.95..CVP..12.14.,
+    MAP..85.95..CVP..14.16.,
+    MAP..95.105..CVP..12.14.,
+    MAP..95.105..CVP..14.16.,
+    MAP..105.115..CVP..12.14.,
+    MAP..105.115..CVP..14.16.,
+    MAP..85.95..CVP..16.18.,
+    MAP..95.105..CVP..16.18.,
+    MAP..105.115..CVP..16.18.))
+
+temp=temp %>% mutate(group5=sum(
+  MAP..45.55..CVP..8.10.,
+  MAP..45.55..CVP..10.12.,
+  MAP..45.55..CVP..12.14.,
+  MAP..45.55..CVP..14.16.,
+  MAP..45.55..CVP..16.18.,
+  MAP..45.55..CVP..18.20.,
+  MAP..55.65..CVP..12.14.,
+  MAP..55.65..CVP..14.16.,
+  MAP..55.65..CVP..16.18.,
+  MAP..55.65..CVP..18.20.,
+  MAP..65.75..CVP..16.18.,
+  MAP..65.75..CVP..18.20.,
+  MAP..75.85..CVP..16.18.,
+  MAP..75.85..CVP..18.20.,
+   MAP..85.95..CVP..18.20.,
+   MAP..95.105..CVP..18.20.,
+   MAP..105.115..CVP..18.20.))
+
+# build groups 
+
+brick_colnames=c("group1","group2","group3","group4","group5")
+
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates,by="id")
+
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+
+###### run regressions 
+
+ressecunj= purrr::map_dfr(brick_colnames, function(brick) {
+  char_form = paste0("delirium", " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out = broom::tidy(mod, conf.int = TRUE, exponentiate = TRUE) 
+  out$formula = char_form
+  out %>% 
+    dplyr::filter(term == brick)
+}, .progress = TRUE) 
+
+
+ressecadj= purrr::map_dfr(brick_colnames, function(brick) {
+  char_form = paste0("delirium", " ~ ", brick, " + ", covar_formmed )
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out = broom::tidy(mod, conf.int = TRUE, exponentiate = TRUE) 
+  out$formula = char_form
+  out %>% 
+    dplyr::filter(term == brick)
+}, .progress = TRUE) 
+
+
+shell_res=rbind(ressecunj,ressecadj)
+shell_res$type=c(rep("univariate",5),rep("adjusted",5))
+shell_res=subset(shell_res,select=-c(formula))
+shell_res=subset(shell_res,select=-c(conf.low,conf.high))
+
+```
+
+
+
+```{r,echo=FALSE}
+
+range_left = function(x, left, right){
+  ifelse(x > left & x <= right, TRUE, FALSE)
+}
+
+plotdf = longdats %>% 
+  mutate(
+    group = case_when(
+      range_left(val_MAP, 95, 115) & between(val_CVP, 0, 8) ~ "group_1",
+      (range_left(val_MAP, 75, 95) & between(val_CVP, 0, 8)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 8, 10)) ~ "group_2",
+      (range_left(val_MAP, 55, 75) & between(val_CVP, 0, 8)) | 
+        (range_left(val_MAP, 65, 85) & range_left(val_CVP, 8, 12)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 10, 12)) ~ "group_3",
+      (between(val_MAP, 45, 55) & between(val_CVP, 0, 8)) | 
+        (range_left(val_MAP, 55, 65) & range_left(val_CVP, 8, 12)) | 
+        (range_left(val_MAP, 65, 115) & range_left(val_CVP, 12, 16)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 16, 18)) ~ "group_4",
+      (between(val_MAP, 45, 55) & range_left(val_CVP, 8, 20)) | 
+        (range_left(val_MAP, 55, 65) & range_left(val_CVP, 12, 20)) | 
+        (range_left(val_MAP, 65, 85) & range_left(val_CVP, 16, 20)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 18, 20)) ~ "group_5"
+    ),
+    cut_MAP = cut(
+      val_MAP,
+      breaks = seq(45, 115, 10),
+      include.lowest = T
+    ),
+    cut_CVP = cut(
+      val_CVP,
+      breaks = seq(0, 20, 2),
+      include.lowest = T
+    )
+  ) %>%
+  dplyr::count(cut_MAP, cut_CVP, group, .drop = F) %>% 
+  drop_na() %>% group_by(cut_MAP, cut_CVP, group) %>%
+  summarize(mean = mean(n)) 
+
+# g1 = "#33A65CFF"
+# g2 = "#A2B627FF"
+# g3 = "#F8B620FF"
+# g4 = "#F06719FF"
+# g5 = "#E03426FF"
+uni_results_plt = 
+  shell_res %>% 
+  filter(type == "univariate") %>% 
+  bind_cols(cut_MAP = c("(95,105]", "(75,85]", "(55,65]", "(95,105]", 
+                        "[45,55]"),
+            cut_CVP = c("(2,4]", "(4,6]", "(6,8]", "(14,16]", "(14,16]")) %>% 
+  rename(group = term) %>% 
+  mutate(pval = ifelse(p.value < 0.001, "p < 0.001", paste0("p = ", round(p.value, 3))))
+
+
+multi_results_plt = 
+  shell_res %>% 
+  filter(type != "univariate") %>%
+  bind_cols(cut_MAP = c("(95,105]", "(75,85]", "(55,65]", "(95,105]", 
+                        "[45,55]"),
+            cut_CVP = c("(2,4]", "(4,6]", "(6,8]", "(14,16]", "(14,16]")) %>% 
+  rename(group = term) %>% 
+  mutate(pval = ifelse(p.value < 0.001, "p < 0.001", paste0("p = ", round(p.value, 3))))
+
+res_plot = 
+  uni_results_plt %>% 
+  select(group, pval, cut_MAP, cut_CVP, estimate) %>% 
+  rename(pval_uni = pval,
+         estimate_uni = estimate) %>% 
+  left_join(multi_results_plt %>% 
+              select(group, pval, cut_MAP, cut_CVP, estimate) %>% 
+              rename(pval_multi = pval,
+                     estimate_multi = estimate))
+```
+
+
+```{r,echo=FALSE}
+res_plot$group=c("group_1","group_2","group_3","group_4","group_5")
+g1 = "#FF3030"
+g2 = "ghostwhite"
+g3 = "floralwhite"
+g4 = "#FF8888"
+g5 = "#FF4D4D"
+
+res_plot$zone=1:5
+
+plot=plotdf %>%
+  ggplot(aes(
+    x = cut_MAP,
+    y = cut_CVP,
+    fill = group
+  )) + geom_tile(col = "black") +
+  labs(
+    x = "MAP (mmHg)",
+    y = "CVP (mmHg)",
+    fill = "Odds Ratio",
+    title = ""
+  ) +
+  scale_fill_manual(values = c(g1, g2, g3, g4, g5))+
+  theme(panel.grid.major = element_blank(),panel.grid.minor = element_blank(),panel.background = element_blank())+
+  theme(text=element_text(size=18))+
+  theme(axis.title.x = element_text(margin=margin(t=7,r=0,b=0,l=0)))+
+  theme(axis.title.y = element_text(margin=margin(t=0,r=7,b=0,l=0)))+
+  theme(legend.position = "none")+
+  geom_label(data = res_plot,
+             aes(x = cut_MAP, y = cut_CVP,
+                 label = paste0("Zone ",zone,"\n Unadj OR = ", format(round(estimate_uni, 2),nsmall=2), "; ", pval_uni,
+                                "\n Adj OR = ", format(round(estimate_multi, 2),nsmall=2), "; ", pval_multi)),
+             col = "black", hjust = 0.25,size=5)
+
+plot
+
+```
+
+
+
+
+# Supplementary Materials 
+
+## Tertile Tables
+
+```{r,echo=FALSE}
+# MAP
+tertid= longdats %>% group_by(id) %>% summarize(count=sum(val_MAP<65,na.rm=TRUE))
+tertiles=quantile(tertid$count, probs = c(1/3, 2/3), na.rm = TRUE)
+
+
+maptertid <- tertid %>%
+  mutate(maptertile = case_when(
+    count <= tertiles[1] ~ "T1<=66",
+    count > tertiles[1] & count <= tertiles[2] ~ "T2 (>66,111)",
+    TRUE ~ "T3 >111"
+  ))
+
+# CVP 
+tertid= longdats %>% group_by(id) %>% summarize(count=sum(val_CVP>12,na.rm=TRUE))
+tertiles=quantile(tertid$count, probs = c(1/3, 2/3), na.rm = TRUE)
+
+
+cvptertid <- tertid %>%
+  mutate(cvptertile = case_when(
+    count <= tertiles[1] ~ "T1<=20",
+    count > tertiles[1] & count <= tertiles[2] ~ "T2 (>20, 64]",
+    TRUE ~ "T3 >64"
+  ))
+
+# MAP<65 and CVP>12 
+
+tertid= longdats %>% group_by(id) %>% summarize(count=sum(val_CVP>12 & val_MAP<65,na.rm=TRUE))
+tertiles=quantile(tertid$count, probs = c(1/3, 2/3), na.rm = TRUE)
+
+
+mapcvptertid <- tertid %>%
+  mutate(mapcvptertile = case_when(
+    count <= tertiles[1] ~ "T1<=2",
+    count > tertiles[1] & count <= tertiles[2] ~ "T2 (>2, 9]",
+    TRUE ~ "T3 >9"
+  ))
+
+#####
+tertdf=maptertid %>% left_join(cvptertid, by="id") %>% left_join(mapcvptertid, by="id")
+deliriumdf= deliriumdf %>% left_join(tertdf %>% dplyr::select(cvptertile,maptertile,mapcvptertile,id), by="id")
+
+tableone_covs= deliriumdf %>% dplyr::select(maptertile,val_age,cat_gender, cat_race, bin_chf, bin_dm, val_creatlst, bin_cva, bin_hypertn,val_perfustm,predmort_euroscore,surgcat3, bin_pvd, bin_priormi,tobaccouse,arrhythafib)
+                                          
+colnames(tableone_covs)=c("MAP Tertile","Age","Gender","Race", "Congestive Heart Failure", "Diabetes", "Baseline Creatinine", "Stroke", "Hypertension", "Length of Bypass", "Euroscore Risk", "Surgery Type", "Peripheral Vascular Disease", "History of Myocardial Infarction", "Tobacco Use", "Atrial Fibrillation")
+
+
+maptertile_table=tableone_covs %>% tbl_summary(by=`MAP Tertile`, statistic=all_continuous()~"{mean} ({sd})", missing_text = "Missing")  %>% add_p()
+maptertile_table
+
+maptertile_df <- as_tibble(maptertile_table) 
+maptertile_df 
+```
+
+
+```{r,echo=FALSE}
+tableone_covs= deliriumdf %>% dplyr::select(cvptertile,val_age,cat_gender, cat_race, bin_chf, bin_dm, val_creatlst, bin_cva, bin_hypertn,val_perfustm,predmort_euroscore,surgcat3, bin_pvd, bin_priormi,tobaccouse,arrhythafib)
+                                          
+colnames(tableone_covs)=c("CVP Tertile","Age","Gender","Race", "Congestive Heart Failure", "Diabetes", "Baseline Creatinine", "Stroke", "Hypertension", "Length of Bypass", "Euroscore Risk", "Surgery Type", "Peripheral Vascular Disease", "History of Myocardial Infarction", "Tobacco Use", "Atrial Fibrillation")
+
+
+cvptertile_table=tableone_covs %>% tbl_summary(by=`CVP Tertile`, statistic=all_continuous()~"{mean} ({sd})", missing_text = "Missing") %>% add_p()
+cvptertile_table
+
+cvptertile_df <- as_tibble(cvptertile_table) 
+cvptertile_df
+```
+
+
+
+
+## Number of subjects and percent in parentheses who spent a least five minutes in brick 
+
+```{r,echo=FALSE}
+temp <- longdats %>% group_by(id,delirium) %>% filter( cat_cpb %in% c("pre", "intra", "post")) %>%
+  mutate(cut_MAP = cut(val_MAP, breaks=seq(45, 115, 10), include.lowest = T),
+         cut_CVP = cut(val_CVP, breaks=c(0, 2, 4,seq(6, 20, 2)), include.lowest = T)) %>%
+  dplyr::count(cut_MAP, cut_CVP, .drop=F) %>% drop_na() %>% mutate(
+    MAP_CVP = paste("MAP", cut_MAP, "CVP", cut_CVP),
+  ) %>% pivot_wider(names_from = MAP_CVP, values_from = n, id_cols = c(id,delirium))
+
+means=colMeans(temp[,-c(1:2)])
+names(means)=names(temp[,-c(1:2)])
+
+temp2=data.frame(means, cvp=rep(c("[0-2]","(2,4]","(4-6]","(6-8]", "(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"),7), map=rep(
+  c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"), each=10))
+temp2$map=factor(temp2$map, levels= c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"))
+temp2$cvp=factor(temp2$cvp, levels=c("[0-2]","(2,4]","(4-6]","(6-8]", "(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"))
+
+
+
+temp2=ifelse(temp[,-c(1:2)]>=5, 1, 0)
+nobsnon=apply(temp2,2,function(x) sum(x!=0))
+MAP=rep(c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"),each=10)
+CVP=rep(c("[0-2]","(2,4]","(4-6]","(6-8]", "(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"),7)
+dats=data.frame(MAP,CVP,nobsnon)
+dats$MAP=factor(dats$MAP, levels= c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"))
+dats$CVP=factor(dats$CVP, levels=c("[0-2]","(2,4]","(4-6]","(6-8]", "(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"))
+dats$labels=paste0(nobsnon,"(",round(nobsnon/length(unique(longdats$id))*100,0),")")
+
+plot=ggplot(dats, aes(MAP, CVP))+geom_tile(aes(fill=nobsnon))+geom_text(aes(label=labels),size=4.5)+xlab("MAP")+ylab("CVP")+labs(fill="Patients")+scale_fill_gradient(high="yellow", low="red")+theme(panel.grid.major = element_blank()     ,panel.grid.minor = element_blank(),panel.background = element_blank())+theme(text=element_text(size=17))+
+  theme(axis.text.y =element_text(vjust=0.3) )+theme(axis.title.x = element_text(margin=margin(t=7,r=0,b=0,l=0)))
+plot
+
+
+```
+
+## Avg number of minutes (SD) spent in each brick 
+
+```{r,echo=FALSE}
+means=colMeans(temp[,-c(1:2)])
+names(means)=names(temp[,-c(1:2)])
+sd=colSds(data.matrix(temp[,-c(1:2)]))
+
+temp2=data.frame(means, cvp=rep(c("[0-2]","(2,4]","(4-6]","(6-8]", "(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"),7), map=rep(
+  c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"), each=10))
+temp2$map=factor(temp2$map, levels= c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"))
+temp2$cvp=factor(temp2$cvp, levels=c("[0-2]","(2,4]","(4-6]","(6-8]", "(8-10]","(10-12]","(12-14]","(14-16]","(16-18]","(18-20]"))
+temp2$sd=sd
+temp2$labels=paste(round(means,0),"(", round(sd,0),")", sep="")
+  
+plot=ggplot(temp2, aes(map, cvp,))+geom_tile(aes(fill=means))+geom_text(aes(label=labels),size=4.5)+xlab("MAP")+ylab("CVP")+labs(fill="Minutes")+scale_fill_gradient(high="yellow", low="red")+theme(panel.grid.major = element_blank()     ,panel.grid.minor = element_blank(),panel.background = element_blank())+theme(text=element_text(size=17))+
+  theme(axis.text.y =element_text(vjust=0.3) )+theme(axis.title.x = element_text(margin=margin(t=7,r=0,b=0,l=0)))
+plot
+
+
+```
+
+
+## Correlation heat map 
+
+```{r}
+
+temp <- longdats %>% group_by(id,delirium) %>% filter( cat_cpb %in% c("pre", "intra", "post")) %>%
+  mutate(cut_MAP = cut(val_MAP, breaks=seq(45, 115, 10), include.lowest = T),
+         cut_CVP = cut(val_CVP, breaks=c(0, 2, 4, seq(6, 20, 2)), include.lowest = T)) %>%
+  dplyr::count(cut_MAP, cut_CVP, .drop=F) %>% drop_na() %>% mutate(
+    MAP_CVP = paste("MAP", cut_MAP, "CVP", cut_CVP),
+  ) %>% pivot_wider(names_from = MAP_CVP, values_from = n, id_cols = c(id,delirium))
+
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.id"]="id"
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+
+temp= temp %>% rowwise() %>% mutate(group1=sum(MAP..95.105..CVP..0.2.,MAP..95.105..CVP..2.4.,MAP..95.105..CVP..4.6.,MAP..95.105..CVP..6.8.,MAP..105.115..CVP..0.2.,MAP..105.115..CVP..2.4.,MAP..105.115..CVP..4.6.,MAP..105.115..CVP..6.8.))
+
+temp = temp %>% rowwise() %>%mutate(group2 = sum(
+  MAP..75.85..CVP..0.2.,
+    MAP..75.85..CVP..2.4.,
+    MAP..75.85..CVP..4.6.,
+    MAP..75.85..CVP..6.8.,
+    MAP..85.95..CVP..0.2.,
+    MAP..85.95..CVP..2.4.,
+    MAP..85.95..CVP..4.6.,
+    MAP..85.95..CVP..6.8.,
+    MAP..85.95..CVP..8.10.,
+    MAP..95.105..CVP..8.10.,
+    MAP..105.115..CVP..8.10.))
+
+temp = temp %>% rowwise() %>% mutate(group3 = sum(
+  MAP..55.65..CVP..0.2.,
+    MAP..55.65..CVP..2.4.,
+    MAP..55.65..CVP..4.6.,
+    MAP..55.65..CVP..6.8.,
+    MAP..65.75..CVP..0.2.,
+    MAP..65.75..CVP..2.4.,
+    MAP..65.75..CVP..4.6.,
+    MAP..65.75..CVP..6.8.,
+    MAP..65.75..CVP..8.10.,
+    MAP..65.75..CVP..10.12.,
+    MAP..75.85..CVP..8.10.,
+    MAP..75.85..CVP..10.12.,
+    MAP..85.95..CVP..10.12.,
+    MAP..95.105..CVP..10.12.,
+    MAP..105.115..CVP..10.12.))
+
+temp=temp %>% rowwise() %>%mutate(group4=sum(
+    MAP..45.55..CVP..0.2.,
+    MAP..45.55..CVP..2.4.,
+    MAP..45.55..CVP..4.6.,
+    MAP..45.55..CVP..6.8.,
+    MAP..55.65..CVP..8.10.,
+    MAP..55.65..CVP..10.12.,
+    MAP..65.75..CVP..12.14.,
+    MAP..65.75..CVP..14.16.,
+    MAP..75.85..CVP..12.14.,
+    MAP..75.85..CVP..14.16.,
+    MAP..85.95..CVP..12.14.,
+    MAP..85.95..CVP..14.16.,
+    MAP..95.105..CVP..12.14.,
+    MAP..95.105..CVP..14.16.,
+    MAP..105.115..CVP..12.14.,
+    MAP..105.115..CVP..14.16.,
+    MAP..85.95..CVP..16.18.,
+    MAP..95.105..CVP..16.18.,
+    MAP..105.115..CVP..16.18.))
+
+temp=temp %>% mutate(group5=sum(
+  MAP..45.55..CVP..8.10.,
+  MAP..45.55..CVP..10.12.,
+  MAP..45.55..CVP..12.14.,
+  MAP..45.55..CVP..14.16.,
+  MAP..45.55..CVP..16.18.,
+  MAP..45.55..CVP..18.20.,
+  MAP..55.65..CVP..12.14.,
+  MAP..55.65..CVP..14.16.,
+  MAP..55.65..CVP..16.18.,
+  MAP..55.65..CVP..18.20.,
+  MAP..65.75..CVP..16.18.,
+  MAP..65.75..CVP..18.20.,
+  MAP..75.85..CVP..16.18.,
+  MAP..75.85..CVP..18.20.,
+   MAP..85.95..CVP..18.20.,
+   MAP..95.105..CVP..18.20.,
+   MAP..105.115..CVP..18.20.))
+
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3,val_proctime)
+temp=merge(temp,redcovariates,by="id")
+
+model.matrix(~0+., data=temp[,73:83]) %>% 
+  cor(use="pairwise.complete.obs") %>% 
+  ggcorrplot(show.diag=FALSE, type="lower", lab=TRUE, lab_size=2)
+```
+
+
+
+## Adjusted Shells + Complete Covariates 
+
+```{r,echo=FALSE}
+
+temp <- longdats %>% group_by(id,delirium) %>% filter( cat_cpb %in% c("pre", "intra", "post")) %>%
+  mutate(cut_MAP = cut(val_MAP, breaks=seq(45, 115, 10), include.lowest = T),
+         cut_CVP = cut(val_CVP, breaks=c(0, 2, 4, seq(6, 20, 2)), include.lowest = T)) %>%
+  dplyr::count(cut_MAP, cut_CVP, .drop=F) %>% drop_na() %>% mutate(
+    MAP_CVP = paste("MAP", cut_MAP, "CVP", cut_CVP),
+  ) %>% pivot_wider(names_from = MAP_CVP, values_from = n, id_cols = c(id,delirium))
+
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.id"]="id"
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+
+temp= temp %>% rowwise() %>% mutate(group1=sum(MAP..95.105..CVP..0.2.,MAP..95.105..CVP..2.4.,MAP..95.105..CVP..4.6.,MAP..95.105..CVP..6.8.,MAP..105.115..CVP..0.2.,MAP..105.115..CVP..2.4.,MAP..105.115..CVP..4.6.,MAP..105.115..CVP..6.8.))
+
+temp = temp %>% rowwise() %>%mutate(group2 = sum(
+  MAP..75.85..CVP..0.2.,
+    MAP..75.85..CVP..2.4.,
+    MAP..75.85..CVP..4.6.,
+    MAP..75.85..CVP..6.8.,
+    MAP..85.95..CVP..0.2.,
+    MAP..85.95..CVP..2.4.,
+    MAP..85.95..CVP..4.6.,
+    MAP..85.95..CVP..6.8.,
+    MAP..85.95..CVP..8.10.,
+    MAP..95.105..CVP..8.10.,
+    MAP..105.115..CVP..8.10.))
+
+temp = temp %>% rowwise() %>% mutate(group3 = sum(
+  MAP..55.65..CVP..0.2.,
+    MAP..55.65..CVP..2.4.,
+    MAP..55.65..CVP..4.6.,
+    MAP..55.65..CVP..6.8.,
+    MAP..65.75..CVP..0.2.,
+    MAP..65.75..CVP..2.4.,
+    MAP..65.75..CVP..4.6.,
+    MAP..65.75..CVP..6.8.,
+    MAP..65.75..CVP..8.10.,
+    MAP..65.75..CVP..10.12.,
+    MAP..75.85..CVP..8.10.,
+    MAP..75.85..CVP..10.12.,
+    MAP..85.95..CVP..10.12.,
+    MAP..95.105..CVP..10.12.,
+    MAP..105.115..CVP..10.12.))
+
+temp=temp %>% rowwise() %>%mutate(group4=sum(
+    MAP..45.55..CVP..0.2.,
+    MAP..45.55..CVP..2.4.,
+    MAP..45.55..CVP..4.6.,
+    MAP..45.55..CVP..6.8.,
+    MAP..55.65..CVP..8.10.,
+    MAP..55.65..CVP..10.12.,
+    MAP..65.75..CVP..12.14.,
+    MAP..65.75..CVP..14.16.,
+    MAP..75.85..CVP..12.14.,
+    MAP..75.85..CVP..14.16.,
+    MAP..85.95..CVP..12.14.,
+    MAP..85.95..CVP..14.16.,
+    MAP..95.105..CVP..12.14.,
+    MAP..95.105..CVP..14.16.,
+    MAP..105.115..CVP..12.14.,
+    MAP..105.115..CVP..14.16.,
+    MAP..85.95..CVP..16.18.,
+    MAP..95.105..CVP..16.18.,
+    MAP..105.115..CVP..16.18.))
+
+temp=temp %>% mutate(group5=sum(
+  MAP..45.55..CVP..8.10.,
+  MAP..45.55..CVP..10.12.,
+  MAP..45.55..CVP..12.14.,
+  MAP..45.55..CVP..14.16.,
+  MAP..45.55..CVP..16.18.,
+  MAP..45.55..CVP..18.20.,
+  MAP..55.65..CVP..12.14.,
+  MAP..55.65..CVP..14.16.,
+  MAP..55.65..CVP..16.18.,
+  MAP..55.65..CVP..18.20.,
+  MAP..65.75..CVP..16.18.,
+  MAP..65.75..CVP..18.20.,
+  MAP..75.85..CVP..16.18.,
+  MAP..75.85..CVP..18.20.,
+   MAP..85.95..CVP..18.20.,
+   MAP..95.105..CVP..18.20.,
+   MAP..105.115..CVP..18.20.))
+
+# build groups 
+
+brick_colnames=c("group1","group2","group3","group4","group5")
+
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates,by="id")
+
+results= as.data.frame(tidy(glm(delirium~group1+group2+group3+group4+group5+val_age+cat_gender+val_perfustm+predmort_euroscore+surgcat3, data = temp, family = binomial() ), conf.int = TRUE, exponentiate = TRUE)%>%select(-std.error))
+
+results$type=c(rep("adjusted",13))
+```
+
+
+
+
+```{r,echo=FALSE}
+#Create shell_res
+
+temp <- longdats %>% group_by(id,delirium) %>% filter( cat_cpb %in% c("pre", "intra", "post")) %>%
+  mutate(cut_MAP = cut(val_MAP, breaks=seq(45, 115, 10), include.lowest = T),
+         cut_CVP = cut(val_CVP, breaks=c(0, 2, 4, seq(6, 20, 2)), include.lowest = T)) %>%
+  dplyr::count(cut_MAP, cut_CVP, .drop=F) %>% drop_na() %>% mutate(
+    MAP_CVP = paste("MAP", cut_MAP, "CVP", cut_CVP),
+  ) %>% pivot_wider(names_from = MAP_CVP, values_from = n, id_cols = c(id,delirium))
+
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.id"]="id"
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+
+temp= temp %>% rowwise() %>% mutate(group1=sum(MAP..95.105..CVP..0.2.,MAP..95.105..CVP..2.4.,MAP..95.105..CVP..4.6.,MAP..95.105..CVP..6.8.,MAP..105.115..CVP..0.2.,MAP..105.115..CVP..2.4.,MAP..105.115..CVP..4.6.,MAP..105.115..CVP..6.8.))
+
+temp = temp %>% rowwise() %>%mutate(group2 = sum(
+  MAP..75.85..CVP..0.2.,
+    MAP..75.85..CVP..2.4.,
+    MAP..75.85..CVP..4.6.,
+    MAP..75.85..CVP..6.8.,
+    MAP..85.95..CVP..0.2.,
+    MAP..85.95..CVP..2.4.,
+    MAP..85.95..CVP..4.6.,
+    MAP..85.95..CVP..6.8.,
+    MAP..85.95..CVP..8.10.,
+    MAP..95.105..CVP..8.10.,
+    MAP..105.115..CVP..8.10.))
+
+temp = temp %>% rowwise() %>% mutate(group3 = sum(
+  MAP..55.65..CVP..0.2.,
+    MAP..55.65..CVP..2.4.,
+    MAP..55.65..CVP..4.6.,
+    MAP..55.65..CVP..6.8.,
+    MAP..65.75..CVP..0.2.,
+    MAP..65.75..CVP..2.4.,
+    MAP..65.75..CVP..4.6.,
+    MAP..65.75..CVP..6.8.,
+    MAP..65.75..CVP..8.10.,
+    MAP..65.75..CVP..10.12.,
+    MAP..75.85..CVP..8.10.,
+    MAP..75.85..CVP..10.12.,
+    MAP..85.95..CVP..10.12.,
+    MAP..95.105..CVP..10.12.,
+    MAP..105.115..CVP..10.12.))
+
+temp=temp %>% rowwise() %>%mutate(group4=sum(
+    MAP..45.55..CVP..0.2.,
+    MAP..45.55..CVP..2.4.,
+    MAP..45.55..CVP..4.6.,
+    MAP..45.55..CVP..6.8.,
+    MAP..55.65..CVP..8.10.,
+    MAP..55.65..CVP..10.12.,
+    MAP..65.75..CVP..12.14.,
+    MAP..65.75..CVP..14.16.,
+    MAP..75.85..CVP..12.14.,
+    MAP..75.85..CVP..14.16.,
+    MAP..85.95..CVP..12.14.,
+    MAP..85.95..CVP..14.16.,
+    MAP..95.105..CVP..12.14.,
+    MAP..95.105..CVP..14.16.,
+    MAP..105.115..CVP..12.14.,
+    MAP..105.115..CVP..14.16.,
+    MAP..85.95..CVP..16.18.,
+    MAP..95.105..CVP..16.18.,
+    MAP..105.115..CVP..16.18.))
+
+temp=temp %>% mutate(group5=sum(
+  MAP..45.55..CVP..8.10.,
+  MAP..45.55..CVP..10.12.,
+  MAP..45.55..CVP..12.14.,
+  MAP..45.55..CVP..14.16.,
+  MAP..45.55..CVP..16.18.,
+  MAP..45.55..CVP..18.20.,
+  MAP..55.65..CVP..12.14.,
+  MAP..55.65..CVP..14.16.,
+  MAP..55.65..CVP..16.18.,
+  MAP..55.65..CVP..18.20.,
+  MAP..65.75..CVP..16.18.,
+  MAP..65.75..CVP..18.20.,
+  MAP..75.85..CVP..16.18.,
+  MAP..75.85..CVP..18.20.,
+   MAP..85.95..CVP..18.20.,
+   MAP..95.105..CVP..18.20.,
+   MAP..105.115..CVP..18.20.))
+
+# build groups 
+
+brick_colnames=c("group1","group2","group3","group4","group5")
+
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates,by="id")
+
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+
+###### run regressions 
+
+ressecunj= purrr::map_dfr(brick_colnames, function(brick) {
+  char_form = paste0("delirium", " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out = broom::tidy(mod, conf.int = TRUE, exponentiate = TRUE) 
+  out$formula = char_form
+  out %>% 
+    dplyr::filter(term == brick)
+}, .progress = TRUE) 
+
+
+shell_res=rbind(ressecunj)
+shell_res$type=c(rep("univariate",5))
+shell_res=subset(shell_res,select=-c(formula))
+
+```
+
+
+
+```{r,echo=FALSE}
+
+
+range_left = function(x, left, right){
+  ifelse(x > left & x <= right, TRUE, FALSE)
+}
+
+plotdf = longdats %>% 
+  mutate(
+    group = case_when(
+      range_left(val_MAP, 95, 115) & between(val_CVP, 0, 8) ~ "group_1",
+      (range_left(val_MAP, 75, 95) & between(val_CVP, 0, 8)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 8, 10)) ~ "group_2",
+      (range_left(val_MAP, 55, 75) & between(val_CVP, 0, 8)) | 
+        (range_left(val_MAP, 65, 85) & range_left(val_CVP, 8, 12)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 10, 12)) ~ "group_3",
+      (between(val_MAP, 45, 55) & between(val_CVP, 0, 8)) | 
+        (range_left(val_MAP, 55, 65) & range_left(val_CVP, 8, 12)) | 
+        (range_left(val_MAP, 65, 115) & range_left(val_CVP, 12, 16)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 16, 18)) ~ "group_4",
+      (between(val_MAP, 45, 55) & range_left(val_CVP, 8, 20)) | 
+        (range_left(val_MAP, 55, 65) & range_left(val_CVP, 12, 20)) | 
+        (range_left(val_MAP, 65, 85) & range_left(val_CVP, 16, 20)) | 
+        (range_left(val_MAP, 85, 115) & range_left(val_CVP, 18, 20)) ~ "group_5"
+    ),
+    cut_MAP = cut(
+      val_MAP,
+      breaks = seq(45, 115, 10),
+      include.lowest = T
+    ),
+    cut_CVP = cut(
+      val_CVP,
+      breaks = seq(0, 20, 2),
+      include.lowest = T
+    )
+  ) %>%
+  dplyr::count(cut_MAP, cut_CVP, group, .drop = F) %>% 
+  drop_na() %>% group_by(cut_MAP, cut_CVP, group) %>%
+  summarize(mean = mean(n)) 
+
+
+uni_results_plt = 
+  results %>%
+  filter(term %in% c("group1","group2","group3","group4","group5")) %>%
+  bind_cols(cut_MAP = c("(95,105]", "(75,85]", "(55,65]", "(95,105]", 
+                        "[45,55]"),
+            cut_CVP = c("(2,4]", "(4,6]", "(6,8]", "(14,16]", "(14,16]")) %>% 
+  rename(group = term) %>% 
+  mutate(pval = ifelse(p.value < 0.001, "p < 0.001", paste0("p = ", round(p.value, 3))))
+
+
+multi_results_plt = 
+  shell_res %>% 
+  filter(type != "unadjusted") %>%
+  bind_cols(cut_MAP = c("(95,105]", "(75,85]", "(55,65]", "(95,105]", 
+                        "[45,55]"),
+            cut_CVP = c("(2,4]", "(4,6]", "(6,8]", "(14,16]", "(14,16]")) %>% 
+  rename(group = term) %>% 
+  mutate(pval = ifelse(p.value < 0.001, "p < 0.001", paste0("p = ", round(p.value, 3))))
+
+res_plot = 
+  uni_results_plt %>% 
+  select(group, pval, cut_MAP, cut_CVP, estimate) %>% 
+  rename(pval_uni = pval,
+         estimate_uni = estimate) %>% 
+  left_join(multi_results_plt %>% 
+              select(group, pval, cut_MAP, cut_CVP, estimate) %>% 
+              rename(pval_multi = pval,
+                     estimate_multi = estimate))
+```
+
+
+```{r,echo=FALSE}
+res_plot$group=c("group_1","group_2","group_3","group_4","group_5")
+g1 = "#FF3030"
+g2 = "gray77"
+g3 = "gray87"
+g4 = "#FF8888"
+g5 = "#FF4D4D"
+
+res_plot$zone=1:5
+
+plot=plotdf %>%
+  ggplot(aes(
+    x = cut_MAP,
+    y = cut_CVP,
+    fill = group
+  )) + geom_tile(col = "black") +
+  labs(
+    x = "MAP (mmHg)",
+    y = "CVP (mmHg)",
+    fill = "Odds Ratio",
+    title = ""
+  ) +
+  scale_fill_manual(values = c(g1, g2, g3, g4, g5))+
+  theme(panel.grid.major = element_blank(),panel.grid.minor = element_blank(),panel.background = element_blank())+
+  theme(text=element_text(size=18))+
+  theme(axis.title.x = element_text(margin=margin(t=7,r=0,b=0,l=0)))+
+  theme(axis.title.y = element_text(margin=margin(t=0,r=7,b=0,l=0)))+
+  theme(legend.position = "none")+
+  geom_label(data = res_plot,
+             aes(x = cut_MAP, y = cut_CVP,
+                 label = paste0("Zone ",zone,"\n Unadj OR = ", format(round(estimate_multi, 2),nsmall=2), "; ", pval_multi,
+                                "\n Adj OR = ", format(round(estimate_uni, 2),nsmall=2), "; ", pval_uni)),
+             col = "black", hjust = 0.25,size=5)
+
+plot
+
+```
+
+
+
+
+
+
+## CVP Barplot 
+
+```{r,echo=FALSE}
+
+get_ranges = function(hemo_data, thresholds, hemo_variable) {
+  column_name = paste0("val_", hemo_variable) # get column of hemodynamic vars from hemo dataset
+  
+  longdats %>%
+    filter(cat_anes == "intra") %>%
+    group_by(id) %>%
+    select(id, time, all_of(column_name)) %>%
+    mutate(across(
+      all_of(column_name),
+      ~ cut(.x,
+            breaks = thresholds,
+            include.lowest = TRUE)
+    )) %>%
+    dplyr::count(across(all_of(column_name)), .drop = FALSE) %>%
+    pivot_wider(
+      values_from = n,
+      id_cols = id,
+      names_from = all_of(column_name)
+    ) %>%
+    ungroup() %>%
+    rename(missing = 'NA') %>%
+    rename_with(~ str_c(hemo_variable, "_", .),-id)
+}
+
+cvp_thresholds = seq(0, 20, 2)
+
+cvp_data = get_ranges(hemo_data = longdats,
+                      thresholds = cvp_thresholds,
+                      hemo_variable = "CVP")
+
+plot1 = map_data %>% 
+  summarize(across(starts_with("MAP") & !contains("missing"),
+                   list(mean = ~mean(.),
+                        sd = ~sd(.),
+                        num5 = ~sum(. >= 5),
+                        pct5 = ~sum(. >= 5) / n()))) %>% 
+  mutate(id = "id") %>% 
+  pivot_longer(cols = -id) %>% 
+  rowwise() %>% 
+  mutate(measure = sub(".*\\_", "", name),
+         metric = strsplit(name, "_")[[1]][2]) %>% 
+  ungroup() %>% 
+  select(-name, -id) %>% 
+  mutate(metric = factor(metric, levels = c("[45,50]", 
+                                            "(50,55]",
+                                            "(55,60]",
+                                            "(60,65]",
+                                            "(65,70]",
+                                            "(70,75]",
+                                            "(75,80]",
+                                            "(80,85]",
+                                            "(85,90]",
+                                            "(90,95]",
+                                            "(95,100]",
+                                            "(100,105]",
+                                            "(105,110]",
+                                            "(110,115]"))) %>% 
+  pivot_wider(names_from = measure, values_from = value) %>% 
+  mutate(lb = mean - sd, ub = mean + sd) %>% 
+  pivot_longer(cols = c(num5, pct5, mean)) %>% 
+  filter(name %in% c("pct5", "mean")) %>% 
+  mutate(value = ifelse(name == "pct5", value * 100, value),
+         lb = ifelse(name == "mean", lb, NA),
+         ub = ifelse(name == "mean", ub, NA)) %>% 
+  ggplot(aes(x = metric, y = value, fill = name)) +
+  theme_bw() +
+  labs(x = "MAP (mmHg) Range", y = "") +
+  theme(legend.position = "bottom") +
+  scale_fill_manual(values=c("#5cB85cff", "#357ebdff"), labels=c("Mean minutes in range", "Percent individuals with at least 5 minutes in range"), name="") +
+  theme(text=element_text(size=17)) +
+  geom_bar(position = position_dodge(), stat = "identity", colour="black") +
+  geom_errorbar(aes(ymin = value, ymax = ub), position = position_dodge(),
+                size = .5) +
+  theme(axis.title.x = element_text(margin=margin(t=8.5,r=0,b=0,l=0))) +
+  theme(legend.text = element_text(size=18),
+        axis.text.y = element_text(size=18),
+        axis.title.x = element_text(size=18))
+
+plot1
+```
+
+
+## MAP Barplot 
+
+```{r,echo=FALSE}
+get_ranges = function(hemo_data, thresholds, hemo_variable) {
+  column_name = paste0("val_", hemo_variable) # get column of hemodynamic vars from hemo dataset
+  
+longdats %>%
+    filter(cat_anes == "intra") %>%
+    group_by(id) %>%
+    select(id, time, all_of(column_name)) %>%
+    mutate(across(
+      all_of(column_name),
+      ~ cut(.x,
+            breaks = thresholds,
+            include.lowest = TRUE)
+    )) %>%
+    dplyr::count(across(all_of(column_name)), .drop = FALSE) %>%
+    pivot_wider(
+      values_from = n,
+      id_cols = id,
+      names_from = all_of(column_name)
+    ) %>%
+    ungroup() %>%
+    rename(missing = 'NA') %>%
+    rename_with(~ str_c(hemo_variable, "_", .),-id)
+}
+
+map_thresholds = seq(45, 115, 5)
+
+map_data = get_ranges(hemo_data = longdats,
+                      thresholds = map_thresholds,
+                      hemo_variable = "MAP")
+
+plot1=map_data %>% 
+  summarize(across(starts_with("MAP") & !contains("missing"),
+                   list(mean = ~mean(.), sd = ~sd(.), num5 = ~sum(. >= 5), pct5 = ~sum(. >= 5) / n()))) %>% 
+  mutate(id = "id") %>% 
+  pivot_longer(cols = -id) %>% 
+  rowwise() %>% 
+  mutate(measure = sub(".*\\_", "", name),
+         metric = strsplit(name, "_")[[1]][2]) %>% 
+  ungroup() %>% 
+  select(-name, -id) %>% 
+  mutate(metric = factor(metric, levels = c("[45,50]", 
+                                            "(50,55]",
+                                            "(55,60]",
+                                            "(60,65]",
+                                            "(65,70]",
+                                            "(70,75]",
+                                            "(75,80]",
+                                            "(80,85]",
+                                            "(85,90]",
+                                            "(90,95]",
+                                            "(95,100]",
+                                            "(100,105]",
+                                            "(105,110]",
+                                            "(110,115]"))) %>% 
+  pivot_wider(names_from = measure, values_from = value) %>% 
+  mutate(lb = mean - sd, ub = mean + sd) %>% 
+  pivot_longer(cols = c(num5, pct5, mean)) %>% 
+  filter(name %in% c("pct5", "mean")) %>% 
+  mutate(value = ifelse(name == "pct5", value * 100, value),
+         lb = ifelse(name == "mean", lb, NA),
+         ub = ifelse(name == "mean", ub, NA)) %>% 
+  ggplot(aes(x = metric, y = value, fill = name))+
+  theme_bw()+
+  labs(x = "MAP (mmHg) Range", y = "")+
+  theme( legend.position = "bottom")+
+scale_fill_manual(values=c( "#5cB85cff", "#357ebdff"),labels= c("Mean minutes in range", "Percent individuals with at least 5 minutes in range"),name="")+theme(text=element_text(size=17))+
+  geom_bar(position = position_dodge(), stat = "identity",colour="black")+
+  geom_errorbar(aes(ymin = value, ymax = ub), position = position_dodge(),
+                size = .5)+theme(axis.title.x = element_text(margin=margin(t=8.5,r=0,b=0,l=0)))+theme(legend.text = element_text(size=18),axis.text.y =element_text(size=18),axis.title.x = element_text(size=18) )
+
+plot1
+```
+
+
+
+## MAP Ranges by increment 10
+
+```{r}
+### MAP by 10
+temp <- longdats %>% filter( cat_cpb %in% c("pre", "intra", "post") ) %>% group_by(id, delirium) %>% filter(!is.na(val_MAP))%>% summarize(
+  map_4550 = sum(val_MAP >=45 &  val_MAP <= 55),
+  map_5055 = sum(val_MAP >55 &  val_MAP <=65),
+  map_5560 = sum(val_MAP >65 &  val_MAP <= 75),
+  map_6065 = sum(val_MAP >75 &  val_MAP <= 85),
+  map_6570 = sum(val_MAP >85 &  val_MAP <= 95),
+  map_7075 = sum(val_MAP >95 &  val_MAP <= 105),
+  map_7580 = sum(val_MAP >105 & val_MAP <= 115)
+) %>% ungroup() 
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+names(temp)[names(temp)=="temp.id"]="id"
+temp[is.na(temp)]=0
+
+
+bricks=colnames(temp)[-c(1:2)]
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates, by="id" )
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+
+###########################################
+outcome="delirium"
+
+jplotdata=function(brick){
+  ######## Bricks Only
+  char_form = paste0(outcome, " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out1 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out1=  out1 %>% 
+    dplyr::filter(term == brick)
+   ######## Covariates 
+  char_form = paste0(outcome, " ~ ", covar_formmed, " + ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out2 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out2=  out2 %>% 
+    dplyr::filter(term == brick)
+  
+  return(cbind(out1,out2))
+}  
+resjplot=t(sapply(bricks, jplotdata))
+resjplot=rbind(resjplot[,1:7], resjplot[,8:14])
+resjplotdat=data.frame(resjplot)
+resjplotdat$term=rep(c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"),2)
+resjplotdat$term=factor(resjplotdat$term,levels=c("[45-55]","(55-65]","(65-75]","(75-85]","(85-95]","(95-105]","(105-115]"))
+resjplotdat$est=exp(as.numeric(resjplotdat$estimate))
+resjplotdat$lb=exp(as.numeric(resjplotdat$conf.low))
+resjplotdat$ub=exp(as.numeric(resjplotdat$conf.high))
+resjplotdat$type=c(rep("Univariate",7),rep("Adjusted",7))
+
+
+############# CMA- Correction for Multiplicity
+#1) subset data 
+
+deldat=temp %>% filter(delirium==1)
+nodeldat=temp %>% filter(delirium==0) 
+
+mat=matrix(,nrow=7,ncol=1000)
+i=0
+while(i<1001){
+  # 2) resample with replacement from delirium and non to form same-sized df
+  samp_del=deldat[sample(nrow(deldat),nrow(deldat),replace=TRUE),]
+  samp_nodel=nodeldat[sample(nrow(nodeldat),nrow(nodeldat),replace=TRUE),]
+  newdata=rbind(samp_del,samp_nodel)
+  ## 3) run regressions for each brick +covariates
+  jplotdata=function(brick){
+    form = as.formula(paste0(outcome, " ~ ", brick, " + ", covar_formmed))
+    mod = glm(formula = form, data = newdata, family = binomial())
+    out2=mod$coefficients[2]
+    return(out2)
+  }
+  # 4) form matrix of betas where each row is betas from 1 sample
+  mat[,i]=t(sapply(bricks, jplotdata))
+  i=i+1
+}
+#5) find correlation matrix
+corr_temp=cor(t(mat))
+cma_val=mvtnorm::qmvnorm(p=0.95,corr=corr_temp,tail="both.tails")$quantile
+#####
+covmeds=resjplotdat %>% filter(type=="Adjusted")
+covmeds$type=rep("Adjusted, with CMA",7)
+covmeds$lb=exp(unlist(unname(covmeds$estimate))-cma_val*unlist(unname(covmeds$std.error)))
+covmeds$ub=exp(unlist(unname(covmeds$estimate))+cma_val*unlist(unname(covmeds$std.error)))
+resjplotdat=rbind(resjplotdat,covmeds)
+resjplotdat$type=factor(resjplotdat$type,levels=c("Univariate","Adjusted","Adjusted, with CMA"))
+
+########## ##### ##### ##### ##### ##### ##### ##### ##### ##### ##### ##### #####  
+#PLOT
+
+
+plot=resjplotdat %>%
+  ggplot()+
+  geom_point(aes(x=term, y=est,col=type),position=position_dodge(0.5))+
+  geom_errorbar(aes(x=term,ymin=lb,ymax=ub,col=type),position=position_dodge(0.5),width=0.6,size=1)+
+  geom_hline(aes(yintercept=1),col="darkgrey")+
+  theme_bw()+guides(fill=guide_legend(title="95% CI"))+labs(colour="95% CI")+theme(legend.position="bottom",axis.text.x=element_text(size=10))+xlab("MAP (mmHg) Range")+ylab("Odds Ratio (Per 5 Min in MAP Range)")+geom_hline(yintercept=1)+theme(text=element_text(size=13))+guides(colour=guide_legend(nrow=4))+geom_hline(yintercept=1,size=0.7)+theme(legend.position = c(0.22,0.81))+theme(legend.key=element_blank(),legend.background = element_blank())+theme(axis.title.x=element_text(margin=margin(t=5)))+theme(axis.title.y=element_text(margin=margin(r=3)))+scale_color_manual(values=c( "#F8766D","#619CFF","#00BA38"),labels=c("Univariate","Adjusted","Adjusted, with CMA"))
+plot
+```
+
+
+## MAP Ranges by increment 15
+
+```{r}
+temp <- longdats %>% filter( cat_cpb %in% c("pre", "intra", "post") ) %>% group_by(id, delirium) %>% filter(!is.na(val_MAP))%>% summarize(
+  map_4560 = sum(val_MAP >=45 &  val_MAP <= 60),
+  map_5055 = sum(val_MAP >60 &  val_MAP <=75),
+  map_5560 = sum(val_MAP >75 &  val_MAP <= 90),
+  map_6065 = sum(val_MAP >90 &  val_MAP <= 105),
+  map_7580 = sum(val_MAP >105 & val_MAP <= 120)
+) %>% ungroup() 
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+names(temp)[names(temp)=="temp.id"]="id"
+temp[is.na(temp)]=0
+
+
+bricks=colnames(temp)[-c(1:2)]
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates, by="id" )
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+
+###########################################
+outcome="delirium"
+
+jplotdata=function(brick){
+  ######## Bricks Only
+  char_form = paste0(outcome, " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out1 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out1=  out1 %>% 
+    dplyr::filter(term == brick)
+   ######## Covariates 
+  char_form = paste0(outcome, " ~ ", covar_formmed, " + ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out2 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out2=  out2 %>% 
+    dplyr::filter(term == brick)
+  
+  return(cbind(out1,out2))
+}  
+resjplot=t(sapply(bricks, jplotdata))
+resjplot=rbind(resjplot[,1:7], resjplot[,8:14])
+resjplotdat=data.frame(resjplot)
+resjplotdat$term=rep(c("[45-60]","(60-75]","(75-90]","(90-105]","(105-120]"),2)
+resjplotdat$term=factor(resjplotdat$term,levels=c("[45-60]","(60-75]","(75-90]","(90-105]","(105-120]"))
+resjplotdat$est=exp(as.numeric(resjplotdat$estimate))
+resjplotdat$lb=exp(as.numeric(resjplotdat$conf.low))
+resjplotdat$ub=exp(as.numeric(resjplotdat$conf.high))
+resjplotdat$type=c(rep("Univariate",5),rep("Adjusted",5))
+
+
+############# CMA- Correction for Multiplicity
+#1) subset data 
+
+deldat=temp %>% filter(delirium==1)
+nodeldat=temp %>% filter(delirium==0) 
+
+mat=matrix(,nrow=5,ncol=1000)
+i=0
+while(i<1001){
+  # 2) resample with replacement from delirium and non to form same-sized df
+  samp_del=deldat[sample(nrow(deldat),nrow(deldat),replace=TRUE),]
+  samp_nodel=nodeldat[sample(nrow(nodeldat),nrow(nodeldat),replace=TRUE),]
+  newdata=rbind(samp_del,samp_nodel)
+  ## 3) run regressions for each brick +covariates
+  jplotdata=function(brick){
+    form = as.formula(paste0(outcome, " ~ ", brick, " + ", covar_formmed))
+    mod = glm(formula = form, data = newdata, family = binomial())
+    out2=mod$coefficients[2]
+    return(out2)
+  }
+  # 4) form matrix of betas where each row is betas from 1 sample
+  mat[,i]=t(sapply(bricks, jplotdata))
+  i=i+1
+}
+#5) find correlation matrix
+corr_temp=cor(t(mat))
+cma_val=mvtnorm::qmvnorm(p=0.95,corr=corr_temp,tail="both.tails")$quantile
+#####
+covmeds=resjplotdat %>% filter(type=="Adjusted")
+covmeds$type=rep("Adjusted, with CMA",5)
+covmeds$lb=exp(unlist(unname(covmeds$estimate))-cma_val*unlist(unname(covmeds$std.error)))
+covmeds$ub=exp(unlist(unname(covmeds$estimate))+cma_val*unlist(unname(covmeds$std.error)))
+resjplotdat=rbind(resjplotdat,covmeds)
+resjplotdat$type=factor(resjplotdat$type,levels=c("Univariate","Adjusted","Adjusted, with CMA"))
+
+########## ##### ##### ##### ##### ##### ##### ##### ##### ##### ##### ##### #####  
+#PLOT
+
+
+plot=resjplotdat %>%
+  ggplot()+
+  geom_point(aes(x=term, y=est,col=type),position=position_dodge(0.5))+
+  geom_errorbar(aes(x=term,ymin=lb,ymax=ub,col=type),position=position_dodge(0.5),width=0.6,size=1)+
+  geom_hline(aes(yintercept=1),col="darkgrey")+
+  theme_bw()+guides(fill=guide_legend(title="95% CI"))+labs(colour="95% CI")+theme(legend.position="bottom",axis.text.x=element_text(size=10))+xlab("MAP (mmHg) Range")+ylab("Odds Ratio (Per 5 Min in MAP Range)")+geom_hline(yintercept=1)+theme(text=element_text(size=13))+guides(colour=guide_legend(nrow=4))+geom_hline(yintercept=1,size=0.7)+theme(legend.position = c(0.22,0.81))+theme(legend.key=element_blank(),legend.background = element_blank())+theme(axis.title.x=element_text(margin=margin(t=5)))+theme(axis.title.y=element_text(margin=margin(r=3)))+scale_color_manual(values=c( "#F8766D","#619CFF","#00BA38"),labels=c("Univariate","Adjusted","Adjusted, with CMA"))
+plot
+```
+
+
+## CVP Ranges by increment 4
+
+
+```{r,echo=FALSE}
+temp <- longdats %>% filter( cat_cpb %in% c("pre", "intra", "post") ) %>% group_by(id, delirium) %>% filter(!is.na(val_CVP))%>% summarize(
+  cvp_4 = sum(val_CVP <= 4),
+  cvp_4_8 = sum(val_CVP >4 &  val_CVP <= 8),
+  cvp_8_12 = sum(val_CVP >8 &  val_CVP <= 12),
+  cvp_12_16 = sum(val_CVP >12 &  val_CVP <= 16),
+  cvp_16_20 = sum(val_CVP >16 &  val_CVP <= 20)
+) %>% ungroup() 
+
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+names(temp)[names(temp)=="temp.id"]="id"
+temp[is.na(temp)]=0
+
+
+bricks=colnames(temp)[-c(1:2)]
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates, by="id" )
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+outcome="delirium"
+
+###########################################
+
+jplotdata=function(brick){
+  ######## Bricks Only
+  char_form = paste0(outcome, " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out1 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out1=  out1 %>% 
+    dplyr::filter(term == brick)
+   ######## Covariates 2
+  char_form = paste0(outcome, " ~ ", covar_formmed, " + ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out2 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out2=  out2 %>% 
+    dplyr::filter(term == brick)
+  return(cbind(out1,out2))
+}  
+resjplot=t(sapply(bricks, jplotdata))
+resjplot=rbind(resjplot[,1:7], resjplot[,8:14])
+resjplotdat=data.frame(resjplot)
+resjplotdat$term=rep(c("[0-4]","(4-8]","(8-12]","(12-16]","(16-20]"),2)
+resjplotdat$term=factor(resjplotdat$term,levels=c("[0-4]","(4-8]","(8-12]","(12-16]","(16-20]"))
+resjplotdat$est=exp(as.numeric(resjplotdat$estimate))
+resjplotdat$lb=exp(as.numeric(resjplotdat$conf.low))
+resjplotdat$ub=exp(as.numeric(resjplotdat$conf.high))
+resjplotdat$type=c(rep("Univariate",5),rep("Adjusted",5))
+
+############# CMA- Correction for Multiplicity
+#1) subset data into delirium and non
+
+deldat=temp %>% filter(delirium==1)
+nodeldat=temp %>% filter(delirium==0) 
+
+mat=matrix(,nrow=5,ncol=1000)
+i=0
+while(i<1001){
+  # 2) resample with replacement from delirium and non to form same-sized df
+  samp_del=deldat[sample(nrow(deldat),nrow(deldat),replace=TRUE),]
+  samp_nodel=nodeldat[sample(nrow(nodeldat),nrow(nodeldat),replace=TRUE),]
+  newdata=rbind(samp_del,samp_nodel)
+  ## 3) run regressions for each brick +covariates
+  jplotdata=function(brick){
+    form = as.formula(paste0(outcome, " ~ ", brick, " + ", covar_formmed))
+    mod = glm(formula = form, data = newdata, family = binomial())
+    out2=mod$coefficients[2]
+    return(out2)
+  }
+  # 4) form matrix of betas where each row is betas from 1 sample
+  mat[,i]=t(sapply(bricks, jplotdata))
+  i=i+1
+}
+#5) find correlation matrix
+corr_temp=cor(t(mat))
+cma_val=mvtnorm::qmvnorm(p=0.95,corr=corr_temp,tail="both.tails")$quantile
+#####
+covmeds=resjplotdat %>% filter(type=="Adjusted")
+covmeds$type=rep("Adjusted, with CMA",5)
+covmeds$lb=exp(unlist(unname(covmeds$estimate))-cma_val*unlist(unname(covmeds$std.error)))
+covmeds$ub=exp(unlist(unname(covmeds$estimate))+cma_val*unlist(unname(covmeds$std.error)))
+resjplotdat=rbind(resjplotdat,covmeds)
+resjplotdat$type=factor(resjplotdat$type,levels=c("Univariate","Adjusted","Adjusted, with CMA"))
+
+
+#################################################################
+# Plot
+
+plot=resjplotdat %>%
+  ggplot()+
+  geom_point(aes(x=term, y=est,col=type),position=position_dodge(0.5))+
+  geom_errorbar(aes(x=term,ymin=lb,ymax=ub,col=type),position=position_dodge(0.5),width=0.6,size=1)+
+  geom_hline(aes(yintercept=1),col="darkgrey")+
+  theme_bw()+guides(fill=guide_legend(title="95% CI"))+labs(colour="95% CI")+theme(legend.position="bottom",axis.text.x=element_text(size=10))+xlab("CVP (mmHg) Range")+ylab("Odds Ratio (Per 5 Min in CVP Range)")+geom_hline(yintercept=1)+theme(text=element_text(size=13))+guides(colour=guide_legend(nrow=4))+geom_hline(yintercept=1,size=0.7)+theme(legend.position = c(0.22,0.81))+theme(legend.key=element_blank(),legend.background = element_blank())+theme(axis.title.x=element_text(margin=margin(t=5)))+theme(axis.title.y=element_text(margin=margin(r=3)))+scale_color_manual(values=c( "#F8766D","#619CFF","#00BA38"),labels=c("Univariate","Adjusted","Adjusted, with CMA"))
+plot
+
+
+```
+
+
+
+## CVP Ranges by increment 6
+
+
+
+```{r,echo=FALSE}
+temp <- longdats %>% filter( cat_cpb %in% c("pre", "intra", "post") ) %>% group_by(id, delirium) %>% filter(!is.na(val_CVP))%>% summarize(
+  cvp_6 = sum(val_CVP <= 6),
+  cvp_4_8 = sum(val_CVP >6 &  val_CVP <= 12),
+  cvp_8_12 = sum(val_CVP >12 &  val_CVP <= 20)
+) %>% ungroup() 
+
+temp=data.frame(temp$id, temp$delirium, apply(temp[,-c(1:2)], 2, function(x) x/5))
+names(temp)[names(temp)=="temp.delirium"]="delirium"
+names(temp)[names(temp)=="temp.id"]="id"
+temp[is.na(temp)]=0
+
+
+bricks=colnames(temp)[-c(1:2)]
+redcovariates=deliriumdf%>% select(id, val_age, cat_gender,val_perfustm,predmort_euroscore,surgcat3)
+temp=merge(temp,redcovariates, by="id" )
+covar_formmed = paste(colnames(redcovariates)[-1], collapse = " + ")
+
+###########################################
+outcome="delirium"
+
+jplotdata=function(brick){
+  ######## Bricks Only
+  char_form = paste0(outcome, " ~ ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out1 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out1=  out1 %>% 
+    dplyr::filter(term == brick)
+   ######## Covariates 
+  char_form = paste0(outcome, " ~ ", covar_formmed, " + ", brick)
+  form = as.formula(char_form)
+  mod = glm(formula = form, data = temp, family = binomial())
+  out2 = broom::tidy(mod, conf.int = TRUE, exponentiate = FALSE)
+  out2=  out2 %>% 
+    dplyr::filter(term == brick)
+  return(cbind(out1,out2))
+}  
+resjplot=t(sapply(bricks, jplotdata))
+resjplot=rbind(resjplot[,1:7], resjplot[,8:14])
+resjplotdat=data.frame(resjplot)
+resjplotdat$term=rep(c("[0-6]","(6-12]","(12-20]"),2)
+resjplotdat$term=factor(resjplotdat$term,levels=c("[0-6]","(6-12]","(12-20]"))
+resjplotdat$est=exp(as.numeric(resjplotdat$estimate))
+resjplotdat$lb=exp(as.numeric(resjplotdat$conf.low))
+resjplotdat$ub=exp(as.numeric(resjplotdat$conf.high))
+resjplotdat$type=c(rep("Univariate",3),rep("Adjusted",3))
+
+############# CMA- Correction for Multiplicity
+#1) subset data into delirium and non
+
+deldat=temp %>% filter(delirium==1)
+nodeldat=temp %>% filter(delirium==0) 
+
+mat=matrix(,nrow=3,ncol=1000)
+i=0
+while(i<1001){
+  # 2) resample with replacement from delirium and non to form same-sized df
+  samp_del=deldat[sample(nrow(deldat),nrow(deldat),replace=TRUE),]
+  samp_nodel=nodeldat[sample(nrow(nodeldat),nrow(nodeldat),replace=TRUE),]
+  newdata=rbind(samp_del,samp_nodel)
+  ## 3) run regressions for each brick +covariates
+  jplotdata=function(brick){
+    form = as.formula(paste0(outcome, " ~ ", brick, " + ", covar_formmed))
+    mod = glm(formula = form, data = newdata, family = binomial())
+    out2=mod$coefficients[2]
+    return(out2)
+  }
+  # 4) form matrix of betas where each row is betas from 1 sample
+  mat[,i]=t(sapply(bricks, jplotdata))
+  i=i+1
+}
+#5) find correlation matrix
+corr_temp=cor(t(mat))
+cma_val=mvtnorm::qmvnorm(p=0.95,corr=corr_temp,tail="both.tails")$quantile
+#####
+covmeds=resjplotdat %>% filter(type=="Adjusted")
+covmeds$type=rep("Adjusted, with CMA",3)
+covmeds$lb=exp(unlist(unname(covmeds$estimate))-cma_val*unlist(unname(covmeds$std.error)))
+covmeds$ub=exp(unlist(unname(covmeds$estimate))+cma_val*unlist(unname(covmeds$std.error)))
+resjplotdat=rbind(resjplotdat,covmeds)
+resjplotdat$type=factor(resjplotdat$type,levels=c("Univariate","Adjusted","Adjusted, with CMA"))
+
+
+#################################################################
+# Plot
+
+plot=resjplotdat %>%
+  ggplot()+
+  geom_point(aes(x=term, y=est,col=type),position=position_dodge(0.5))+
+  geom_errorbar(aes(x=term,ymin=lb,ymax=ub,col=type),position=position_dodge(0.5),width=0.6,size=1)+
+  geom_hline(aes(yintercept=1),col="darkgrey")+
+  theme_bw()+guides(fill=guide_legend(title="95% CI"))+labs(colour="95% CI")+theme(legend.position="bottom",axis.text.x=element_text(size=10))+xlab("CVP (mmHg) Range")+ylab("Odds Ratio (Per 5 Min in CVP Range)")+geom_hline(yintercept=1)+theme(text=element_text(size=13))+guides(colour=guide_legend(nrow=4))+geom_hline(yintercept=1,size=0.7)+theme(legend.position = c(0.22,0.81))+theme(legend.key=element_blank(),legend.background = element_blank())+theme(axis.title.x=element_text(margin=margin(t=5)))+theme(axis.title.y=element_text(margin=margin(r=3)))+scale_color_manual(values=c( "#F8766D","#619CFF","#00BA38"),labels=c("Univariate","Adjusted","Adjusted+MultiplictyCorrection"))
+plot
+
+
+```
